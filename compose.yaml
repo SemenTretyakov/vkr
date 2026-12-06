@@ -1,0 +1,125 @@
+name: event-delivery-lab
+
+x-postgres: &postgres
+  image: postgres:18.1-alpine
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vkr -d vkr"]
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+services:
+  producer-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: vkr
+      POSTGRES_PASSWORD: vkr_local
+      POSTGRES_DB: vkr
+    volumes:
+      - producer-data:/var/lib/postgresql
+
+  consumer-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: vkr
+      POSTGRES_PASSWORD: vkr_local
+      POSTGRES_DB: vkr
+    volumes:
+      - consumer-data:/var/lib/postgresql
+
+  migrate-producer:
+    build: .
+    command: ["/app/migrate", "/migrations/producer"]
+    environment:
+      DATABASE_URL: postgres://vkr:vkr_local@producer-db:5432/vkr?sslmode=disable
+    depends_on:
+      producer-db:
+        condition: service_healthy
+
+  migrate-consumer:
+    build: .
+    command: ["/app/migrate", "/migrations/consumer"]
+    environment:
+      DATABASE_URL: postgres://vkr:vkr_local@consumer-db:5432/vkr?sslmode=disable
+    depends_on:
+      consumer-db:
+        condition: service_healthy
+
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  kafka-init:
+    image: apache/kafka:4.1.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - /opt/kafka/bin/kafka-topics.sh
+      - --bootstrap-server
+      - kafka:9092
+      - --create
+      - --if-not-exists
+      - --topic
+      - disposal-requests
+      - --partitions
+      - "3"
+      - --replication-factor
+      - "1"
+
+  producer:
+    build: .
+    command: ["/app/producer"]
+    environment:
+      DATABASE_URL: postgres://vkr:vkr_local@producer-db:5432/vkr?sslmode=disable
+      KAFKA_BROKER: kafka:9092
+    ports:
+      - "127.0.0.1:${PRODUCER_PORT:-8085}:8080"
+    depends_on:
+      migrate-producer:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  consumer:
+    build: .
+    command: ["/app/consumer"]
+    restart: on-failure:5
+    environment:
+      DATABASE_URL: postgres://vkr:vkr_local@consumer-db:5432/vkr?sslmode=disable
+      KAFKA_BROKER: kafka:9092
+    depends_on:
+      migrate-consumer:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+
+volumes:
+  producer-data:
+  consumer-data:
+  kafka-data:
+
